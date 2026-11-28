@@ -6,7 +6,7 @@ name: Build Debug APK
 #   manager/build.gradle 的 outputFileName 会把产物重命名为
 #   月虹提权助手-<versionName>-debug.apk，落在 manager/build/outputs/apk/debug/
 #
-# 从各模块 build.gradle 读出的硬性工具链要求：
+# ── 工具链要求（来自各模块 build.gradle）──────────────────────────────
 #   * JDK 21（kotlin.jvmToolchain(21)，Java 21 source/target）
 #   * AGP 9.1.1 + Gradle 9.3.1（wrapper 已固定，统一用 wrapper 跑）
 #   * compileSdk 37 / buildTools 36.0.0 / minSdk 29 / targetSdk 37
@@ -17,9 +17,21 @@ name: Build Debug APK
 #       - third_party/ghostlock/tools/extract_rs（GhostLock OTA 提取器）
 #   * 只产出 arm64-v8a
 #
-# 上游 Gradle 脚本按 Windows 开发机书写（硬编码 clang++.exe / llvm-ar.exe /
-# aarch64-linux-android34-clang.cmd，Cargo.toml 里也写死了较高的 rust-version），
-# 因此本工作流在 Linux runner 上先做一次幂等 patch 再构建，不改动仓库源码。
+# ── 上游脚本的 Windows 假设 ───────────────────────────────────────────
+# third_party/ghostlock/app/build.gradle 硬编码了 clang++.exe / llvm-strip.exe /
+# llvm-ar.exe / aarch64-linux-android34-clang.cmd，Cargo.toml 里也写死了较高的
+# rust-version。本工作流在 Linux runner 上先做一次幂等 patch 再构建，
+# 只改 CI 工作区内的副本，不写回仓库。
+#
+# ── Actions 版本（全部 Node.js 24 运行时）──────────────────────────────
+#   actions/checkout@v7              （v4 为 node20，已弃用）
+#   actions/setup-java@v6            （v4 已废弃不再更新）
+#   android-actions/setup-android@v4 （v3 为 node20；v4 起 Node24 + cmdline-tools 22）
+#   actions/cache@v6                 （v4 为 node20）
+#   gradle/actions/setup-gradle@v6   （v4 为 node20）
+#   actions/upload-artifact@v7       （v4 为 node20）
+# 注：Node24 版 action 需要 runner >= 2.327.1；GitHub 托管 runner 已满足。
+# 生产环境建议按 commit SHA 固定，见文末注释。
 
 on:
   workflow_dispatch:
@@ -63,7 +75,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           # GhostLock 的 versionCode 来自 `git rev-list --count HEAD`；
           # 浅克隆会让它退化成 1，这里保留完整历史。
@@ -71,22 +83,26 @@ jobs:
           submodules: recursive
 
       - name: Set up JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '21'
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@v4
+        with:
+          # 默认只装 platform-tools；其余组件在下一步按版本精确安装。
+          packages: 'platform-tools'
+          # 许可证静默接受，避免日志被几十屏文本刷掉。
+          log-accepted-android-sdk-licenses: false
 
       - name: Install Android SDK packages
         run: |
           set -euo pipefail
-          yes | sdkmanager --licenses > /dev/null 2>&1 || true
 
           install_pkg() {
             pkg="$1"
-            # compileSdk 37 / NDK 29 属于较新的组件，逐个 channel 试装。
+            # compileSdk 37 属于较新/预览组件，逐个 channel 试装。
             for channel in "" "--channel=3" "--channel=2"; do
               if sdkmanager ${channel} "$pkg" < /dev/null > /dev/null; then
                 echo "installed: ${pkg} ${channel}"
@@ -97,7 +113,6 @@ jobs:
             return 0
           }
 
-          install_pkg "platform-tools"
           install_pkg "platforms;android-${ANDROID_COMPILE_SDK}"
           install_pkg "build-tools;${ANDROID_BUILD_TOOLS}"
           install_pkg "ndk;${ANDROID_NDK_VERSION}"
@@ -183,12 +198,16 @@ jobs:
           } >> "$GITHUB_ENV"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-home-cache-cleanup: false
+          # v6 默认 enhanced 缓存（私有仓库为预览服务）；这里用完全开源的
+          # actions/cache 封装，避免依赖第三方缓存服务。
+          cache-provider: basic
+          # 自动校验 gradle-wrapper.jar 的已知校验和。
+          validate-wrappers: true
 
       - name: Cache Cargo registry
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
@@ -270,7 +289,7 @@ jobs:
 
       - name: Upload debug APK
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_artifact }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: yuehong-debug-apk-${{ github.run_number }}
           path: dist/*.apk
@@ -279,10 +298,20 @@ jobs:
 
       - name: Upload build reports on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: build-reports-${{ github.run_number }}
           path: |
             **/build/reports/**
           if-no-files-found: ignore
           retention-days: 7
+
+# ── 固定到 commit SHA 的写法（推荐用于生产）────────────────────────────
+# 下列短 SHA 对应上面各 major tag 在本工作流编写时的最新提交；完整 40 位
+# SHA 请在对应仓库的 Releases/Tags 页面复制，然后替换上面的 `@vN`：
+#   actions/checkout            v7.0.1   3d3c42e
+#   actions/setup-java          v6.3.0   d1374f8
+#   android-actions/setup-android v4.0.4 be39fa8
+#   actions/cache               v6.1.0   55cc834
+#   gradle/actions              v6.4.1   8da46b5
+#   actions/upload-artifact     v7.0.2   cf430e0

@@ -296,9 +296,37 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+      - name: Summarize Gradle problems report
+        # Gradle 9 把弃用项写进 build/reports/problems/problems-report.html，
+        # 正文全由 JS 渲染、数据是内嵌 JSON，直接贴日志不可读。
+        # 这里调仓库内的 tools/summarize_problems_report.py 聚合后写进
+        # Step Summary，永远不因警告而失败。
+        if: always()
+        run: |
+          set -uo pipefail
+          shopt -s nullglob
+
+          reports=(build/reports/problems/problems-report.html
+                   */build/reports/problems/problems-report.html
+                   */*/build/reports/problems/problems-report.html)
+          if [ ${#reports[@]} -eq 0 ]; then
+            echo "未生成 problems-report.html（本次无弃用告警）"
+            exit 0
+          fi
+
+          {
+            echo "### Gradle 问题报告"
+            echo
+            echo '```'
+            python3 tools/summarize_problems_report.py "${reports[0]}" || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          # 日志里也给一份完整输出，便于不打开 Summary 时排查
+          python3 tools/summarize_problems_report.py "${reports[@]}" || true
+
       - name: Upload Gradle reports
-        # 即使构建成功也留档：Gradle 9 会生成 problems-report.html，
-        # 里面是下次升级 Gradle 10 前必须清掉的弃用项清单。
+        # 报告本体留档，方便事后对比弃用项是否减少。
         if: always()
         uses: actions/upload-artifact@v7
         with:
@@ -308,6 +336,8 @@ jobs:
             **/build/reports/**
           if-no-files-found: ignore
           retention-days: 7
+
+
 
 # ── 固定到 commit SHA 的写法（推荐用于生产）────────────────────────────
 # 下列短 SHA 对应上面各 major tag 在本工作流编写时的最新提交；完整 40 位

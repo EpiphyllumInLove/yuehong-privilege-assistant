@@ -1,0 +1,288 @@
+name: Build Debug APK
+
+# 月虹提权助手 (roro.stellar.yuehong) Debug APK 编译流水线
+#
+# 构建入口：./gradlew :manager:assembleDebug
+#   manager/build.gradle 的 outputFileName 会把产物重命名为
+#   月虹提权助手-<versionName>-debug.apk，落在 manager/build/outputs/apk/debug/
+#
+# 从各模块 build.gradle 读出的硬性工具链要求：
+#   * JDK 21（kotlin.jvmToolchain(21)，Java 21 source/target）
+#   * AGP 9.1.1 + Gradle 9.3.1（wrapper 已固定，统一用 wrapper 跑）
+#   * compileSdk 37 / buildTools 36.0.0 / minSdk 29 / targetSdk 37
+#   * NDK 29.0.13113456（manager CMake、GhostLock C++、GhostKey C、dfroot）
+#   * CMake 3.22.1+
+#   * Rust stable + target aarch64-linux-android
+#       - assistant/src/main/jni/vrext（DirtyFrag VR 偏移提取器）
+#       - third_party/ghostlock/tools/extract_rs（GhostLock OTA 提取器）
+#   * 只产出 arm64-v8a
+#
+# 上游 Gradle 脚本按 Windows 开发机书写（硬编码 clang++.exe / llvm-ar.exe /
+# aarch64-linux-android34-clang.cmd，Cargo.toml 里也写死了较高的 rust-version），
+# 因此本工作流在 Linux runner 上先做一次幂等 patch 再构建，不改动仓库源码。
+
+on:
+  workflow_dispatch:
+    inputs:
+      gradle_args:
+        description: '附加 Gradle 参数（例如 --info 或 -Pfoo=bar）'
+        required: false
+        default: ''
+      upload_artifact:
+        description: '是否上传 APK 产物'
+        type: boolean
+        required: false
+        default: true
+  push:
+    paths-ignore:
+      - '**/*.md'
+      - 'LICENSES/**'
+  pull_request:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GRADLE_TASK: ':manager:assembleDebug'
+  ANDROID_COMPILE_SDK: '37'
+  ANDROID_BUILD_TOOLS: '36.0.0'
+  ANDROID_NDK_VERSION: '29.0.13113456'
+  ANDROID_CMAKE_VERSION: '3.22.1'
+  RUST_TARGET: 'aarch64-linux-android'
+
+jobs:
+  build-debug-apk:
+    name: assembleDebug
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # GhostLock 的 versionCode 来自 `git rev-list --count HEAD`；
+          # 浅克隆会让它退化成 1，这里保留完整历史。
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
+
+          install_pkg() {
+            pkg="$1"
+            # compileSdk 37 / NDK 29 属于较新的组件，逐个 channel 试装。
+            for channel in "" "--channel=3" "--channel=2"; do
+              if sdkmanager ${channel} "$pkg" < /dev/null > /dev/null; then
+                echo "installed: ${pkg} ${channel}"
+                return 0
+              fi
+            done
+            echo "::warning::sdkmanager 安装失败：${pkg}（AGP 可能自行下载）"
+            return 0
+          }
+
+          install_pkg "platform-tools"
+          install_pkg "platforms;android-${ANDROID_COMPILE_SDK}"
+          install_pkg "build-tools;${ANDROID_BUILD_TOOLS}"
+          install_pkg "ndk;${ANDROID_NDK_VERSION}"
+          install_pkg "cmake;${ANDROID_CMAKE_VERSION}"
+
+          sdkmanager --list_installed || true
+
+      - name: Install Rust toolchain
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add "${RUST_TARGET}" --toolchain stable
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: Patch host-specific native/Rust assumptions
+        # 只修改 CI 工作区内的副本；sed 幂等，重复执行无副作用。
+        run: |
+          set -euo pipefail
+
+          ghostlock_gradle=third_party/ghostlock/app/build.gradle
+          if [ -f "$ghostlock_gradle" ]; then
+            sed -i \
+              -e "s/'clang++\.exe'/'clang++'/" \
+              -e "s/'llvm-strip\.exe'/'llvm-strip'/" \
+              -e "s/'aarch64-linux-android34-clang\.cmd'/'aarch64-linux-android34-clang'/" \
+              -e "s/'llvm-ar\.exe'/'llvm-ar'/" \
+              "$ghostlock_gradle"
+            echo '--- 工具名已改为 Linux 版本 ---'
+            grep -nE "clang\+\+|llvm-strip|llvm-ar|aarch64-linux-android34-clang" "$ghostlock_gradle"
+          fi
+
+          # edition 2024 只需 Rust 1.85+；删掉 rust-version 门槛，避免 cargo
+          # 因 runner 上 stable 的版本号而直接拒绝构建。
+          for manifest in \
+            assistant/src/main/jni/vrext/Cargo.toml \
+            third_party/ghostlock/tools/extract_rs/Cargo.toml; do
+            [ -f "$manifest" ] || continue
+            sed -i -E '/^[[:space:]]*rust-version[[:space:]]*=/d' "$manifest"
+            echo "--- ${manifest} ---"
+            grep -nE '^(name|version|edition|rust-version)' "$manifest" || true
+          done
+
+      - name: Prepare local.properties / server.properties
+        run: |
+          set -euo pipefail
+
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/android-sdk}}"
+          echo "SDK root: ${SDK_ROOT}"
+
+          # 优先精确匹配 NDK 版本，未装成功则退回已安装的最高版本。
+          NDK_DIR="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          if [ ! -d "${NDK_DIR}" ] && [ -d "${SDK_ROOT}/ndk" ]; then
+            NDK_DIR="$(find "${SDK_ROOT}/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n1 || true)"
+          fi
+          echo "NDK dir: ${NDK_DIR:-<none>}"
+
+          {
+            echo "sdk.dir=${SDK_ROOT}"
+            if [ -n "${NDK_DIR}" ] && [ -d "${NDK_DIR}" ]; then
+              echo "ndk.dir=${NDK_DIR}"
+            fi
+            # settings.gradle 会无条件读取 api.useLocal，缺省会抛 NPE。
+            echo "api.useLocal=false"
+          } > local.properties
+          cat local.properties
+
+          # 公开源码不含 server.properties；复制空值模板，使联网功能编译为“未配置”。
+          if [ ! -f server.properties ]; then
+            cp server.properties.example server.properties
+          fi
+
+          # assistant / ghostlock 的 Gradle 脚本通过环境变量解析 NDK。
+          {
+            echo "ANDROID_SDK_ROOT=${SDK_ROOT}"
+            echo "ANDROID_HOME=${SDK_ROOT}"
+            if [ -n "${NDK_DIR}" ] && [ -d "${NDK_DIR}" ]; then
+              echo "ANDROID_NDK_HOME=${NDK_DIR}"
+              echo "ANDROID_NDK_ROOT=${NDK_DIR}"
+            fi
+          } >> "$GITHUB_ENV"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-home-cache-cleanup: false
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            assistant/src/main/jni/vrext/target
+            third_party/ghostlock/tools/extract_rs/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Environment diagnostics
+        run: |
+          java -version
+          echo "ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-}"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-}"
+          ./gradlew --version
+
+      - name: Build debug APK
+        env:
+          # gradle.properties 只给了 2g；GhostLock 的 LTO/C++23 编译会 OOM。
+          GRADLE_OPTS: '-Xmx4g -Dfile.encoding=UTF-8'
+          INPUT_GRADLE_ARGS: ${{ inputs.gradle_args }}
+        run: |
+          set -euo pipefail
+
+          # 脚本里大量闭包式 Exec / Copy 任务，开启配置缓存反而容易出错。
+          gradle_flags=(
+            --no-daemon
+            --stacktrace
+            --console=plain
+            --warning-mode=summary
+            --no-configuration-cache
+          )
+
+          if [ -n "${INPUT_GRADLE_ARGS}" ]; then
+            # shellcheck disable=SC2206
+            gradle_flags+=(${INPUT_GRADLE_ARGS})
+          fi
+
+          echo "::group::gradle ${GRADLE_TASK} ${gradle_flags[*]}"
+          ./gradlew "${GRADLE_TASK}" "${gradle_flags[@]}"
+          echo "::endgroup::"
+
+      - name: Collect APK
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          shopt -s nullglob
+
+          apks=(manager/build/outputs/apk/debug/*.apk)
+          if [ ${#apks[@]} -eq 0 ]; then
+            echo "::error::未找到 Debug APK：manager/build/outputs/apk/debug/*.apk"
+            find manager/build/outputs -maxdepth 5 -type f -name '*.apk' || true
+            exit 1
+          fi
+
+          for apk in "${apks[@]}"; do
+            name="$(basename "${apk}")"
+            cp "${apk}" "dist/${name%.apk}-run${GITHUB_RUN_NUMBER}.apk"
+            echo "APK: ${apk} ($(stat -c%s "${apk}") bytes)"
+          done
+          ls -l dist
+
+          {
+            echo "## 月虹提权助手 Debug APK"
+            echo
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| Gradle 任务 | \`${GRADLE_TASK}\` |"
+            echo "| 版本 | v1.6.7（versionCode 167） |"
+            echo "| ABI | arm64-v8a |"
+            echo "| minSdk / targetSdk / compileSdk | 29 / 37 / 37 |"
+            echo "| 提交 | \`${GITHUB_SHA::7}\` |"
+            echo "| 产物 | $(ls dist | tr '\n' ' ') |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload debug APK
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.upload_artifact }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuehong-debug-apk-${{ github.run_number }}
+          path: dist/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports-${{ github.run_number }}
+          path: |
+            **/build/reports/**
+          if-no-files-found: ignore
+          retention-days: 7

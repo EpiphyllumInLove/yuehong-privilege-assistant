@@ -296,12 +296,15 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload build reports on failure
-        if: failure()
+      - name: Upload Gradle reports
+        # 即使构建成功也留档：Gradle 9 会生成 problems-report.html，
+        # 里面是下次升级 Gradle 10 前必须清掉的弃用项清单。
+        if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: build-reports-${{ github.run_number }}
+          name: gradle-reports-${{ github.run_number }}
           path: |
+            **/build/reports/problems/**
             **/build/reports/**
           if-no-files-found: ignore
           retention-days: 7

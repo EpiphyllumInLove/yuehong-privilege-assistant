@@ -15,8 +15,18 @@ name: Build Debug APK
 #     ANDROID_NDK_HOME 环境变量传达，ndk.dir 在 AGP 中已弃用）。
 #  4. debug 构建使用 AGP 自动生成的 debug keystore，不需要 keystore.properties。
 #
-# 若 sdkmanager 中暂时没有声明里的精确版本，会自动回退到可用的最高版本
-# （并用 -Pandroid.ndkPath 绕过 ndkVersion 校验）。
+# 关于 SDK Platform 的命名（踩过的坑）：
+#   API 36 起 sdkmanager 只有 platforms;android-37.0 / 37.1 / 37.2，没有裸 android-37。
+#   AGP 的 compileSdk release(37) 对应 android-37.0，因此先尝试 N.0 再尝试裸 N；
+#   若最终只能用 37.x（x>0），必须改写为
+#     compileSdk { version = release(37) { minorApiLevel = x } }
+#   —— minorApiLevel 是 release() 的 lambda 参数，**不是** compileSdk 块内的属性，
+#   更不能拼成 release(37.2)（release 只接受 Int，会报
+#   "Could not find method release() for arguments [37.2]"）。
+#
+# 回退策略：只在**同主版本**内回退（37.x 之间、36.x 之间），绝不跨主版本降级；
+# 没有任何可用版本时直接报错，而不是拿一个过旧的 SDK 静默通过。
+# NDK 若非精确版本，会用 -Pandroid.ndkPath 绕过 ndkVersion 校验。
 #
 # Action 版本（均运行在 Node.js 24，避开 Node 20 弃用告警；
 # 要求 GitHub 托管 runner，或自建 runner >= 2.327.1）：
@@ -137,8 +147,8 @@ jobs:
           SDKROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
           [ -n "$SDKROOT" ] || { echo "::error::ANDROID_SDK_ROOT 未设置"; exit 1; }
 
-          # setup-android v4 默认装 cmdline-tools 22.0（目录名是版本号，不再是 latest），
-          # 因此按 PATH -> cmdline-tools/latest -> 任一已装版本 的顺序定位。
+          # setup-android v4 装的 cmdline-tools 目录名是版本号（如 22.0），不再是 latest；
+          # 按 PATH -> cmdline-tools/latest -> 任一已装版本 的顺序定位。
           SDKMANAGER=""
           for candidate in "$(command -v sdkmanager || true)" \
                            "$SDKROOT/cmdline-tools/latest/bin/sdkmanager" \
@@ -151,60 +161,119 @@ jobs:
           [ -n "$SDKMANAGER" ] || { echo "::error::找不到 sdkmanager"; exit 1; }
           echo "sdkmanager=${SDKMANAGER}"
 
-          # sdkmanager 会在消费完 stdin 前退出，yes 因此收到 SIGPIPE；
-          # 这里屏蔽该噪声，并且不依赖退出码，改为「检查目标目录是否生成」。
+          # sdkmanager 会在读完 stdin 前退出，yes 因此收到 SIGPIPE；
+          # 屏蔽该噪声，且不依赖退出码，统一用「目录是否生成」判定安装结果。
           sdk_run() {
             ( set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" "$@" >/dev/null 2>&1 ) || true
-          }
-          # 列出某个前缀的所有可用包名，按版本升序
-          sdk_versions() {
-            ( set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" --list 2>/dev/null ) \
-              | tr -d '\r' \
-              | sed -n "s/^[[:space:]]*\($1[0-9][0-9.]*\)[[:space:]]*|.*/\1/p" \
-              | sort -uV || true
           }
 
           sdk_run --licenses
 
-          # 依次尝试：精确版本 -> 已安装/可用的最高版本
-          # 参数：包名前缀（含末尾分号或连字符）、期望版本、安装后应存在的相对目录、目录内版本占位
-          resolve_or_install() {
-            local base="$1" wanted="$2" dir_template="$3" candidate latest
-
-            candidate="$wanted"
-            sdk_run --install "${base}${candidate}"
-            if [ ! -d "$SDKROOT/${dir_template//__VER__/$candidate}" ]; then
-              latest=$(sdk_versions "$base" | sed "s|^${base}||" | tail -n 1)
-              if [ -z "$latest" ]; then
-                echo "::error::${base}${wanted} 安装失败，且没有可回退版本" >&2
-                return 1
-              fi
-              echo "::warning::${base}${wanted} 不可用，回退到 ${base}${latest}" >&2
-              candidate="$latest"
-              sdk_run --install "${base}${candidate}"
-              [ -d "$SDKROOT/${dir_template//__VER__/$candidate}" ] || {
-                echo "::error::回退版本 ${base}${candidate} 仍未安装成功" >&2
-                return 1
-              }
-            fi
-            printf '%s\n' "$candidate"
+          # 列出某前缀下能安装的包名
+          sdk_candidates() {
+            ( set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" --list 2>/dev/null ) \
+              | tr -d '\r' \
+              | sed -n "s/^[[:space:]]*\($1[0-9][0-9._]*\)[[:space:]]*|.*/\1/p" \
+              | sort -uV || true
           }
 
-          platform=$(resolve_or_install 'platforms;android-' "$ANDROID_COMPILE_SDK" \
-            'platforms/android-__VER__')
+          # 从候选里挑「同主版本」的，按版本降序（最高在前）。
+          # 不跨主版本回退：build-tools 36.x 缺失时宁可失败，也不静默降到 34.x。
+          same_major_desc() {
+            local base="$1" major="${2%%.*}" name ver
+            while IFS= read -r name; do
+              [ -n "$name" ] || continue
+              ver="${name#${base}}"
+              [ "${ver%%.*}" = "$major" ] || continue
+              printf '%s\n' "$ver"
+            done < <(sdk_candidates "$base") \
+              | sort -Vr
+          }
+
+          # 安装并返回**目录里真实存在的版本**。
+          # $1 包名前缀（含分号）  $2 期望版本  $3 落盘目录模板（__VER__ 占位）
+          try_install() {
+            local base="$1" ver="$2" dir_template="$3"
+            sdk_run --install "${base}${ver}"
+            [ -d "$SDKROOT/${dir_template//__VER__/$ver}" ] || return 1
+            printf '%s\n' "$ver"
+          }
+
+          resolve_or_install() {
+            local base="$1" wanted="$2" dir_template="$3" ver
+
+            # 1) 精确版本
+            if try_install "$base" "$wanted" "$dir_template"; then
+              return 0
+            fi
+
+            # 2) 同主版本内的其他次要版本（降序优先，最新在前）
+            while IFS= read -r ver; do
+              [ -n "$ver" ] || continue
+              [ "$ver" = "$wanted" ] && continue
+              if try_install "$base" "$ver" "$dir_template"; then
+                echo "::warning::${base}${wanted} 不可用，使用同主版本内可用的 ${base}${ver}" >&2
+                return 0
+              fi
+            done < <(same_major_desc "$base" "$wanted")
+
+            echo "::error::${base}${wanted} 及其同主版本备选均不可用" >&2
+            return 1
+          }
+
+          # 平台要单独处理：AGP 的 release(N) 对应 platforms/android-N.0
+          # （API 36 起目录名带次版本号，已无裸 android-N），故先试 N.0，再试裸 N。
+          resolve_platform() {
+            local wanted="$1" pick ver
+
+            for pick in "${wanted}.0" "$wanted"; do
+              if try_install 'platforms;android-' "$pick" 'platforms/android-__VER__'; then
+                return 0
+              fi
+            done
+
+            # 同主版本内的次版本，升序优先：37.1 优于 37.2（差异最小）
+            while IFS= read -r ver; do
+              [ -n "$ver" ] || continue
+              if try_install 'platforms;android-' "$ver" 'platforms/android-__VER__'; then
+                echo "::warning::platforms;android-${wanted}.0 不可用，回退到 android-${ver}" >&2
+                return 0
+              fi
+            done < <(same_major_desc 'platforms;android-' "$wanted" | tac)
+
+            echo "::error::找不到可用的 platforms;android-${wanted}" >&2
+            return 1
+          }
+
+          platform=$(resolve_platform "$ANDROID_COMPILE_SDK")
           build_tools=$(resolve_or_install 'build-tools;' "$ANDROID_BUILD_TOOLS" \
             'build-tools/__VER__')
           cmake=$(resolve_or_install 'cmake;' "$ANDROID_CMAKE_VERSION" 'cmake/__VER__')
           ndk=$(resolve_or_install 'ndk;' "$ANDROID_NDK_VERSION" 'ndk/__VER__')
+
+          # 拆出主/次版本：android-37 -> 37（无 minor）；android-37.0 -> 37（minor 为 0 时省略）；
+          # android-37.2 -> 37 + minor=2（需要 minorApiLevel）。
+          compile_major="$platform"
+          compile_minor=""
+          case "$platform" in
+            *.*)
+              compile_major="${platform%%.*}"
+              compile_minor="${platform#*.}"
+              if [ "$compile_minor" = "0" ]; then
+                compile_minor=""
+              fi
+              ;;
+          esac
+
           NDK_EXACT=true
           [ "$ndk" = "$ANDROID_NDK_VERSION" ] || NDK_EXACT=false
-
           NDK_DIR="$SDKROOT/ndk/$ndk"
           [ -d "$NDK_DIR" ] || { echo "::error::NDK 目录缺失：$NDK_DIR"; exit 1; }
-          [ -d "$SDKROOT/platforms/android-$platform" ] || echo "::warning::platform 目录异常"
 
           {
             echo "ANDROID_PLATFORM_VERSION=$platform"
+            echo "ANDROID_COMPILE_SDK_MAJOR=$compile_major"
+            echo "ANDROID_COMPILE_SDK_MINOR=$compile_minor"
             echo "ANDROID_BUILD_TOOLS=$build_tools"
             echo "ANDROID_CMAKE_VERSION=$cmake"
             echo "ANDROID_NDK_VERSION=$ndk"
@@ -214,35 +283,80 @@ jobs:
             echo "NDK_BIN=$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
           } >> "$GITHUB_ENV"
 
-          printf 'platform=%s buildTools=%s cmake=%s ndk=%s exact=%s\n' \
-            "$platform" "$build_tools" "$cmake" "$ndk" "$NDK_EXACT"
+          printf 'platform=android-%s (major=%s minor=%s) buildTools=%s cmake=%s ndk=%s exact=%s\n' \
+            "$platform" "$compile_major" "${compile_minor:-0}" \
+            "$build_tools" "$cmake" "$ndk" "$NDK_EXACT"
 
       - name: 版本兜底改写（仅当与实际安装版本不一致）
         if: ${{ github.event_name != 'workflow_dispatch' || inputs.allow_sdk_fallback }}
         run: |
           set -euo pipefail
 
+          MAJOR="$ANDROID_COMPILE_SDK_MAJOR"
+          MINOR="${ANDROID_COMPILE_SDK_MINOR:-}"
+          TOOLS="$ANDROID_BUILD_TOOLS"
+
           declared_platform=$(awk '/version = release\(/ { gsub(/[^0-9]/, "", $NF); print $NF; exit }' build.gradle)
-          declared_build_tools=$(awk -F'"' '/buildToolsVersion/ { print $2; exit }' build.gradle)
+          declared_tools=$(awk -F'"' '/buildToolsVersion/ { print $2; exit }' build.gradle)
 
           needs_edit=false
-          [ "$ANDROID_PLATFORM_VERSION" = "$declared_platform" ] || needs_edit=true
-          [ "$ANDROID_BUILD_TOOLS" = "$declared_build_tools" ] || needs_edit=true
+          [ "$MAJOR" = "$declared_platform" ] || needs_edit=true
+          [ "$TOOLS" = "$declared_tools" ] || needs_edit=true
+          [ -n "$MINOR" ] && needs_edit=true
 
           if [ "$needs_edit" = false ]; then
             echo "编译 SDK 与 Build Tools 与声明一致，无需改写。"
             exit 0
           fi
 
-          echo "::warning::改写构建脚本：compileSdk -> $ANDROID_PLATFORM_VERSION，buildTools -> $ANDROID_BUILD_TOOLS"
-          sed -i -E "s/version = release\([0-9]+\)/version = release($ANDROID_PLATFORM_VERSION)/" build.gradle
-          sed -i -E "s/targetSdk = [0-9]+/targetSdk = $ANDROID_PLATFORM_VERSION/" build.gradle
-          sed -i -E "s/buildToolsVersion = \"[^\"]*\"/buildToolsVersion = \"$ANDROID_BUILD_TOOLS\"/" build.gradle
-          sed -i -E "s/compileSdk [0-9]+/compileSdk $ANDROID_PLATFORM_VERSION/" \
-            third_party/ghostlock/app/build.gradle third_party/ghostkey/app/build.gradle
+          echo "::warning::按实际安装版本改写：android-$ANDROID_PLATFORM_VERSION（release($MAJOR) + minor=${MINOR:-0}），buildTools -> $TOOLS"
 
-          grep -nE 'release\([0-9]+\)|targetSdk|buildToolsVersion' build.gradle || true
-          grep -nE 'compileSdk' third_party/ghostlock/app/build.gradle \
+          # 交给 python 改写：AGP 的 minorApiLevel 必须写在 release(...) 的 lambda 里，
+          # 不能平铺在 compileSdk 块中，更不能拼成 release(37.2)。
+          python3 - "$MAJOR" "$MINOR" "$TOOLS" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          major, minor, tools = sys.argv[1], sys.argv[2], sys.argv[3]
+
+          def spec_block(indent):
+              """生成 compileSdk { ... } 区块；minor 非空时用 release 的 lambda 形式。"""
+              pad = " " * indent
+              inner = f"{pad}    version = release({major})"
+              if minor:
+                  inner = (f"{pad}    version = release({major}) {{\n"
+                           f"{pad}        minorApiLevel = {minor}\n"
+                           f"{pad}    }}")
+              return f"compileSdk {{\n{inner}\n{pad}}}"
+
+          def rewrite(path, indent, pattern):
+              p = pathlib.Path(path)
+              if not p.is_file():
+                  return
+              text = p.read_text(encoding="utf-8")
+              new_text, n = re.subn(pattern, spec_block(indent), text, count=1)
+              if n:
+                  p.write_text(new_text, encoding="utf-8")
+
+          # 根工程原本就是 compileSdk { version = release(37) }
+          root = pathlib.Path("build.gradle")
+          text = root.read_text(encoding="utf-8")
+          text = re.sub(r"compileSdk\s*\{[^}]*\}",
+                                    spec_block(12), text, count=1)
+          text = re.sub(r"targetSdk\s*=\s*\d+", f"targetSdk = {major}", text)
+          text = re.sub(r'buildToolsVersion\s*=\s*"[^"]*"',
+                        f'buildToolsVersion = "{tools}"', text)
+          root.write_text(text, encoding="utf-8")
+
+          # 上游内嵌模块用简写 compileSdk 37
+          for name in ("third_party/ghostlock/app/build.gradle",
+                       "third_party/ghostkey/app/build.gradle"):
+              rewrite(name, 4, r"compileSdk\s*\{[^}]*\}|compileSdk\s+\d+")
+          PY
+
+          grep -nE 'compileSdk|targetSdk|buildToolsVersion|minorApiLevel|release\(' build.gradle || true
+          grep -nE 'compileSdk|minorApiLevel|release\(' third_party/ghostlock/app/build.gradle \
             third_party/ghostkey/app/build.gradle || true
 
       - name: 安装 Rust 工具链与 aarch64-linux-android target

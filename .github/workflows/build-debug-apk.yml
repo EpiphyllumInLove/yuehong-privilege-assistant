@@ -439,6 +439,60 @@ jobs:
           ls -l clang++.exe llvm-strip.exe llvm-ar.exe 2>/dev/null || true
           ls -l aarch64-linux-android*-clang.cmd 2>/dev/null || true
 
+      - name: 修正 GhostLock 原生构建的宏转义（仅 Linux）
+        run: |
+          set -euo pipefail
+
+          # 背景：third_party/ghostlock/app/build.gradle 里
+          #   def targetConfigDefine = '-DTARGET_CONFIG_H=' + '\\' + '"kernel/target.h' + '\\' + '"'
+          # 会在命令行上生成 -DTARGET_CONFIG_H=\"kernel/target.h\"（带反斜杠）。
+          # 这个写法在 Windows 上靠 MSVC 风格转义碰巧能用，但在 Linux/NDK clang 下
+          # ProcessBuilder 不做 shell 脱引号，clang 会报
+          #   warning: missing terminating " character
+          # 导致 core/kernel/offset.h 的 #include TARGET_CONFIG_H 展开失败，
+          # 最终 core/main.cpp 编译 exit 1。
+          # 这里只改工作区副本（不提交），把宏改成 <kernel/target.h> 形式，
+          # 它没有引号，完全绕开转义差异。
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          path = pathlib.Path("third_party/ghostlock/app/build.gradle")
+          text = path.read_text(encoding="utf-8")
+
+          old = re.search(r"^\s*def targetConfigDefine\s*=.*$", text, flags=re.M)
+          if not old:
+              raise SystemExit("未找到 targetConfigDefine 定义，上游可能已重写该行")
+
+          new_line = ('    def targetConfigDefine = "-DTARGET_CONFIG_H=<kernel/target.h>"')
+          text = text[:old.start()] + new_line + text[old.end():]
+          path.write_text(text, encoding="utf-8")
+          print("patched:", new_line.strip())
+          PY
+
+          grep -n 'targetConfigDefine' third_party/ghostlock/app/build.gradle
+
+          # 预检：用修正后的参数直接语法检查真实的 core/main.cpp，
+          # 完整复现 buildGhostlockNative 的编译命令（同 -I / 同宏 / 同 -std）。
+          # 这一步能把 clang 的错误讯息暴露在日志里（Gradle 用 inheritIO 时
+          # 子进程输出有时只落在 daemon 日志，不进入 build log）。
+          NDK_CLANG="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
+          if [ ! -x "$NDK_CLANG" ]; then
+            echo "::warning::未找到 $NDK_CLANG，跳过预检"
+          else
+            (
+              cd third_party/ghostlock/src
+              "$NDK_CLANG" \
+                --target=aarch64-linux-android35 \
+                -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
+                -Icore \
+                '-DTARGET_CONFIG_H=<kernel/target.h>' \
+                -std=c++23 -fno-rtti \
+                -fsyntax-only core/main.cpp
+            ) && echo '预检通过：core/main.cpp 语法检查 OK' \
+              || { echo '::error::预检失败：core/main.cpp 仍无法编译，请查看上方 clang 输出'; exit 1; }
+          fi
+
       - name: 生成 local.properties 并调整 Gradle 堆
         run: |
           set -euo pipefail

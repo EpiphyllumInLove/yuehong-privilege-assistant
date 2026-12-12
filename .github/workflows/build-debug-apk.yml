@@ -1,0 +1,423 @@
+name: Build Debug APK
+
+# 在 GitHub Actions（ubuntu-latest）上构建 :manager:assembleDebug，产出 debug APK。
+#
+# 这是针对本仓库定制的流程，几个关键点：
+#  1. 工具链：JDK 21 + compileSdk 37 + BuildTools 36.0.0 + NDK 29.0.13113456 +
+#     CMake 3.22.1 + Rust（aarch64-linux-android target）。
+#     版本号在下面的「解析工程版本」步骤里从仓库文件读取，避免与构建脚本漂移。
+#  2. third_party/ghostlock 与 third_party/ghostkey 的 Gradle 脚本硬编码了 Windows
+#     风格的 NDK 工具名（clang++.exe / llvm-strip.exe / llvm-ar.exe /
+#     aarch64-linux-android34-clang.cmd），因此需要在 Linux NDK bin 目录生成同名
+#     sh 垫片（见「NDK 兼容垫片」步骤）。
+#  3. settings.gradle 直接读取 local.properties 的 api.useLocal，缺键会 NPE，
+#     所以必须先写 local.properties（只写 sdk.dir + api.useLocal；NDK 位置用
+#     ANDROID_NDK_HOME 环境变量传达，ndk.dir 在 AGP 中已弃用）。
+#  4. debug 构建使用 AGP 自动生成的 debug keystore，不需要 keystore.properties。
+#
+# 若 sdkmanager 中暂时没有声明里的精确版本，会自动回退到可用的最高版本
+# （并用 -Pandroid.ndkPath 绕过 ndkVersion 校验）。
+
+on:
+  workflow_dispatch:
+    inputs:
+      gradle_task:
+        description: 'Gradle 任务'
+        required: false
+        default: ':manager:assembleDebug'
+        type: string
+      allow_sdk_fallback:
+        description: '声明版本不可用时回退到已安装的最高版本'
+        required: false
+        default: true
+        type: boolean
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSES/**'
+  pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSES/**'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  ANDROID_COMPILE_SDK: '37'
+  ANDROID_BUILD_TOOLS: '36.0.0'
+  ANDROID_NDK_VERSION: '29.0.13113456'
+  ANDROID_CMAKE_VERSION: '3.22.1'
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: '10'
+
+jobs:
+  debug-apk:
+    name: assembleDebug @ ubuntu-latest
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 需要历史：ghostlock 模块用 `git rev-list --count HEAD` 生成 VERSION_CODE
+          fetch-depth: 0
+
+      - name: 释放磁盘空间
+        continue-on-error: true
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift /opt/ghc || true
+          sudo rm -rf /usr/local/lib/android/sdk/system-images || true
+          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          df -h /
+
+      - name: Setup JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          log-accepted-android-sdk-licenses: true
+
+      - name: 解析工程版本（与仓库构建脚本保持一致）
+        run: |
+          set -euo pipefail
+
+          wrapper_version=$(awk -F'gradle-' '/distributionUrl/ { split($2, a, "-bin"); print a[1]; exit }' \
+            gradle/wrapper/gradle-wrapper.properties)
+          compile_sdk=$(awk '/version = release\(/ { gsub(/[^0-9]/, "", $NF); print $NF; exit }' build.gradle)
+          build_tools=$(awk -F'"' '/buildToolsVersion/ { print $2; exit }' build.gradle)
+          ndk_version=$(awk -F'"' '/ndkVersion/ { print $2; exit }' build.gradle)
+          # manager/build.gradle 里写 "3.22.1+"，sdkmanager 包名不带加号
+          cmake_version=$(awk -F'"' '/version = "/ { print $2; exit }' manager/build.gradle | tr -d '+')
+          app_version=$(awk -F'"' '/yuehongVersionName/ { print $2; exit }' build.gradle | sed 's/^v//')
+
+          printf 'gradle=%s compileSdk=%s buildTools=%s ndk=%s cmake=%s app=%s\n' \
+            "${wrapper_version:-?}" "${compile_sdk:-?}" "${build_tools:-?}" \
+            "${ndk_version:-?}" "${cmake_version:-?}" "${app_version:-?}"
+
+          {
+            echo "GRADLE_WRAPPER_VERSION=${wrapper_version:-9.3.1}"
+            echo "ANDROID_COMPILE_SDK=${compile_sdk:-$ANDROID_COMPILE_SDK}"
+            echo "ANDROID_BUILD_TOOLS=${build_tools:-$ANDROID_BUILD_TOOLS}"
+            echo "ANDROID_NDK_VERSION=${ndk_version:-$ANDROID_NDK_VERSION}"
+            echo "ANDROID_CMAKE_VERSION=${cmake_version:-$ANDROID_CMAKE_VERSION}"
+            echo "APP_VERSION=${app_version:-0.0.0}"
+          } >> "$GITHUB_ENV"
+
+      - name: 安装 SDK Platform / Build Tools / NDK / CMake
+        run: |
+          set -euo pipefail
+
+          SDKROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          [ -n "$SDKROOT" ] || { echo "::error::ANDROID_SDK_ROOT 未设置"; exit 1; }
+
+          SDKMANAGER="$SDKROOT/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMANAGER" ] || SDKMANAGER="$(command -v sdkmanager)"
+          echo "sdkmanager=${SDKMANAGER}"
+
+          # sdkmanager 会在消费完 stdin 前退出，yes 因此收到 SIGPIPE；
+          # 这里屏蔽该噪声，并且不依赖退出码，改为「检查目标目录是否生成」。
+          sdk_run() {
+            ( set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" "$@" >/dev/null 2>&1 ) || true
+          }
+          # 列出某个前缀的所有可用包名，按版本升序
+          sdk_versions() {
+            ( set +o pipefail; yes 2>/dev/null | "$SDKMANAGER" --list 2>/dev/null ) \
+              | tr -d '\r' \
+              | sed -n "s/^[[:space:]]*\($1[0-9][0-9.]*\)[[:space:]]*|.*/\1/p" \
+              | sort -uV || true
+          }
+
+          sdk_run --licenses
+
+          # 依次尝试：精确版本 -> 已安装/可用的最高版本
+          # 参数：包名前缀（含末尾分号或连字符）、期望版本、安装后应存在的相对目录、目录内版本占位
+          resolve_or_install() {
+            local base="$1" wanted="$2" dir_template="$3" candidate latest
+
+            candidate="$wanted"
+            sdk_run --install "${base}${candidate}"
+            if [ ! -d "$SDKROOT/${dir_template//__VER__/$candidate}" ]; then
+              latest=$(sdk_versions "$base" | sed "s|^${base}||" | tail -n 1)
+              if [ -z "$latest" ]; then
+                echo "::error::${base}${wanted} 安装失败，且没有可回退版本" >&2
+                return 1
+              fi
+              echo "::warning::${base}${wanted} 不可用，回退到 ${base}${latest}" >&2
+              candidate="$latest"
+              sdk_run --install "${base}${candidate}"
+              [ -d "$SDKROOT/${dir_template//__VER__/$candidate}" ] || {
+                echo "::error::回退版本 ${base}${candidate} 仍未安装成功" >&2
+                return 1
+              }
+            fi
+            printf '%s\n' "$candidate"
+          }
+
+          platform=$(resolve_or_install 'platforms;android-' "$ANDROID_COMPILE_SDK" \
+            'platforms/android-__VER__')
+          build_tools=$(resolve_or_install 'build-tools;' "$ANDROID_BUILD_TOOLS" \
+            'build-tools/__VER__')
+          cmake=$(resolve_or_install 'cmake;' "$ANDROID_CMAKE_VERSION" 'cmake/__VER__')
+          ndk=$(resolve_or_install 'ndk;' "$ANDROID_NDK_VERSION" 'ndk/__VER__')
+          NDK_EXACT=true
+          [ "$ndk" = "$ANDROID_NDK_VERSION" ] || NDK_EXACT=false
+
+          NDK_DIR="$SDKROOT/ndk/$ndk"
+          [ -d "$NDK_DIR" ] || { echo "::error::NDK 目录缺失：$NDK_DIR"; exit 1; }
+          [ -d "$SDKROOT/platforms/android-$platform" ] || echo "::warning::platform 目录异常"
+
+          {
+            echo "ANDROID_PLATFORM_VERSION=$platform"
+            echo "ANDROID_BUILD_TOOLS=$build_tools"
+            echo "ANDROID_CMAKE_VERSION=$cmake"
+            echo "ANDROID_NDK_VERSION=$ndk"
+            echo "ANDROID_NDK_HOME=$NDK_DIR"
+            echo "ANDROID_NDK_ROOT=$NDK_DIR"
+            echo "NDK_EXACT=$NDK_EXACT"
+            echo "NDK_BIN=$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          } >> "$GITHUB_ENV"
+
+          printf 'platform=%s buildTools=%s cmake=%s ndk=%s exact=%s\n' \
+            "$platform" "$build_tools" "$cmake" "$ndk" "$NDK_EXACT"
+
+      - name: 版本兜底改写（仅当与实际安装版本不一致）
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.allow_sdk_fallback }}
+        run: |
+          set -euo pipefail
+
+          declared_platform=$(awk '/version = release\(/ { gsub(/[^0-9]/, "", $NF); print $NF; exit }' build.gradle)
+          declared_build_tools=$(awk -F'"' '/buildToolsVersion/ { print $2; exit }' build.gradle)
+
+          needs_edit=false
+          [ "$ANDROID_PLATFORM_VERSION" = "$declared_platform" ] || needs_edit=true
+          [ "$ANDROID_BUILD_TOOLS" = "$declared_build_tools" ] || needs_edit=true
+
+          if [ "$needs_edit" = false ]; then
+            echo "编译 SDK 与 Build Tools 与声明一致，无需改写。"
+            exit 0
+          fi
+
+          echo "::warning::改写构建脚本：compileSdk -> $ANDROID_PLATFORM_VERSION，buildTools -> $ANDROID_BUILD_TOOLS"
+          sed -i -E "s/version = release\([0-9]+\)/version = release($ANDROID_PLATFORM_VERSION)/" build.gradle
+          sed -i -E "s/targetSdk = [0-9]+/targetSdk = $ANDROID_PLATFORM_VERSION/" build.gradle
+          sed -i -E "s/buildToolsVersion = \"[^\"]*\"/buildToolsVersion = \"$ANDROID_BUILD_TOOLS\"/" build.gradle
+          sed -i -E "s/compileSdk [0-9]+/compileSdk $ANDROID_PLATFORM_VERSION/" \
+            third_party/ghostlock/app/build.gradle third_party/ghostkey/app/build.gradle
+
+          grep -nE 'release\([0-9]+\)|targetSdk|buildToolsVersion' build.gradle || true
+          grep -nE 'compileSdk' third_party/ghostlock/app/build.gradle \
+            third_party/ghostkey/app/build.gradle || true
+
+      - name: 安装 Rust 工具链与 aarch64-linux-android target
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
+          rustup target list --installed
+
+      - name: 对齐 Cargo 的 rust-version 约束
+        run: |
+          set -euo pipefail
+
+          runner_rustc=$(rustc --version | awk '{print $2}')
+          echo "runner rustc: ${runner_rustc}"
+
+          mapfile -t manifests < <(grep -rl '^rust-version' --include='Cargo.toml' . || true)
+          if [ "${#manifests[@]}" -eq 0 ]; then
+            echo "没有声明 rust-version 的 crate。"
+            exit 0
+          fi
+
+          # 先尝试装 Cargo.toml 要求的确切工具链；装不上就把声明放宽到 runner 版本
+          # （只改工作区，不提交）。ghostlock-extract 目前要求 1.97.1。
+          while IFS= read -r declared; do
+            [ -n "$declared" ] || continue
+            echo "::group::rustup toolchain install ${declared}"
+            if rustup toolchain install "$declared" --profile minimal --no-self-update; then
+              echo "::endgroup::"
+              rustup target add --toolchain "$declared" aarch64-linux-android
+              rustup default "$declared"
+              rustc --version
+              echo "已切换到 ${declared}"
+              exit 0
+            fi
+            echo "::endgroup::"
+            echo "::warning::工具链 ${declared} 不可用，放宽 rust-version 到 ${runner_rustc}"
+          done < <(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' "${manifests[@]}" | sort -u)
+
+          for f in "${manifests[@]}"; do
+            declared=$(sed -n 's/^rust-version = "\([^"]*\)".*/\1/p' "$f")
+            edition=$(sed -n 's/^edition = "\([^"]*\)".*/\1/p' "$f")
+            echo "${f}: rust-version=${declared:-?} edition=${edition:-?} -> ${runner_rustc}"
+            sed -i -E "s/^rust-version = \"[^\"]*\"/rust-version = \"${runner_rustc}\"/" "$f"
+          done
+
+      - name: NDK 兼容垫片（Windows 风格工具名）
+        run: |
+          set -euo pipefail
+          cd "$NDK_BIN"
+
+          make_shim() {
+            local shim="$1" target="$2"
+            printf '#!/bin/sh\nexec "$(dirname "$0")/%s" "$@"\n' "$target" > "$shim"
+            chmod +x "$shim"
+            echo "shim: ${shim} -> ${target}"
+          }
+
+          # ghostlock 用 clang++.exe / llvm-strip.exe / llvm-ar.exe
+          make_shim clang++.exe    clang++
+          make_shim llvm-strip.exe llvm-strip
+          make_shim llvm-ar.exe    llvm-ar
+
+          # ghostlock 的 cargo 任务把 CC / linker 指向 aarch64-linux-android34-clang.cmd
+          for api in 33 34 35; do
+            driver="aarch64-linux-android${api}-clang"
+            if [ -e "$driver" ]; then
+              make_shim "${driver}.cmd" "$driver"
+            else
+              printf '#!/bin/sh\nexec "$(dirname "$0")/clang" --target=aarch64-linux-android%s "$@"\n' "$api" \
+                > "${driver}.cmd"
+              chmod +x "${driver}.cmd"
+              echo "shim(fallback): ${driver}.cmd"
+            fi
+          done
+
+          ls -l clang++.exe llvm-strip.exe llvm-ar.exe 2>/dev/null || true
+          ls -l aarch64-linux-android*-clang.cmd 2>/dev/null || true
+
+      - name: 生成 local.properties 并调整 Gradle 堆
+        run: |
+          set -euo pipefail
+
+          # settings.gradle 直接取 props["api.useLocal"]，键缺失会 NPE
+          {
+            printf 'sdk.dir=%s\n' "$ANDROID_SDK_ROOT"
+            printf 'api.useLocal=false\n'
+          } > local.properties
+          cat local.properties
+
+          # 工程自带 -Xmx2048m；Compose + KSP + NDK 多模块在 CI 上偏紧
+          sed -i -E 's#^org\.gradle\.jvmargs=.*#org.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8#' gradle.properties
+          grep -n 'org.gradle.jvmargs' gradle.properties || true
+          chmod +x gradlew
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: 缓存 cargo 依赖
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: 环境自检
+        run: |
+          set -euo pipefail
+          java -version
+          echo "SDK=$ANDROID_SDK_ROOT"
+          echo "NDK=$ANDROID_NDK_HOME"
+          ls "$ANDROID_SDK_ROOT/platforms" || true
+          ls "$ANDROID_SDK_ROOT/build-tools" || true
+          ls "$ANDROID_SDK_ROOT/ndk" || true
+          ls "$ANDROID_SDK_ROOT/cmake" || true
+          ./gradlew --version
+
+      - name: 构建 Debug APK
+        env:
+          GRADLE_TASK: ${{ github.event.inputs.gradle_task || ':manager:assembleDebug' }}
+        run: |
+          set -euo pipefail
+          echo "gradle 任务：${GRADLE_TASK}"
+
+          args=("$GRADLE_TASK" --stacktrace --warning-mode=summary --console=plain)
+          if [ "${NDK_EXACT:-true}" != "true" ]; then
+            echo "::warning::NDK 使用 $ANDROID_NDK_HOME（非 $ANDROID_NDK_VERSION），追加 -Pandroid.ndkPath"
+            args+=("-Pandroid.ndkPath=$ANDROID_NDK_HOME")
+          fi
+
+          ./gradlew "${args[@]}"
+
+      - name: 收集产物
+        run: |
+          set -euo pipefail
+          mkdir -p artifact
+
+          count=0
+          while IFS= read -r apk; do
+            [ -n "$apk" ] || continue
+            count=$((count + 1))
+            dest="artifact/yuehong-v${APP_VERSION}-debug-${count}.apk"
+            cp "$apk" "$dest"
+            printf '%s (%s) -> %s\n' "$apk" "$(du -h "$apk" | cut -f1)" "$dest"
+          done < <(find manager/build/outputs/apk -type f -name '*.apk' | sort)
+
+          if [ "$count" -eq 0 ]; then
+            echo "::error::未找到 APK"
+            find manager/build/outputs -maxdepth 4 -type f | head -n 50 || true
+            exit 1
+          fi
+
+          ( cd artifact && sha256sum ./*.apk > SHA256SUMS.txt && cat SHA256SUMS.txt )
+
+          {
+            echo "### Debug APK 构建完成"
+            echo ""
+            echo "- 版本：\`v${APP_VERSION}\`"
+            echo "- 提交：\`${GITHUB_SHA::7}\`"
+            echo "- 任务：\`${GRADLE_TASK:-:manager:assembleDebug}\`"
+            echo "- NDK：\`${ANDROID_NDK_HOME:-unknown}\`（精确匹配：${NDK_EXACT:-true}）"
+            echo ""
+            echo "| 文件 | 大小 | SHA-256 |"
+            echo "| --- | --- | --- |"
+            while IFS= read -r apk; do
+              printf '| %s | %s | `%s` |\n' "$(basename "$apk")" \
+                "$(du -h "$apk" | cut -f1)" "$(sha256sum "$apk" | cut -d' ' -f1)"
+            done < <(ls -1 artifact/*.apk)
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: yuehong-debug-apk-v${{ env.APP_VERSION }}-${{ github.run_number }}
+          path: |
+            artifact/*.apk
+            artifact/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+      - name: 上传构建日志（失败时）
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_number }}
+          path: |
+            **/build/reports/**
+            **/build/outputs/logs/**
+            **/.cxx/**
+            **/build/intermediates/cxx/**
+          if-no-files-found: ignore
+          retention-days: 7
